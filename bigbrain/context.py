@@ -6,32 +6,45 @@ from memory_client import search_long_term_memory
 conversation_history = []
 
 
-def add_message(role: str, content: str):
+def _resolve_history(history=None):
+    return conversation_history if history is None else history
+
+
+def add_message(
+    role: str,
+    content: str,
+    history=None,
+    max_messages: int | None = None,
+):
     """
     Stores a message in short-term memory for the current running session.
     role should be 'user' or 'assistant'.
     """
 
-    conversation_history.append({
+    target_history = _resolve_history(history)
+    target_history.append({
         "role": role,
         "content": content
     })
 
+    if max_messages is not None and len(target_history) > max_messages:
+        del target_history[:-max_messages]
 
-def get_recent_history(max_messages: int = 8):
+
+def get_recent_history(max_messages: int = 8, history=None):
     """
     Returns the most recent short-term messages.
     """
 
-    return conversation_history[-max_messages:]
+    return _resolve_history(history)[-max_messages:]
 
 
-def format_recent_history(max_messages: int = 8):
+def format_recent_history(max_messages: int = 8, history=None):
     """
     Converts recent short-term history into readable text for the model.
     """
 
-    recent_messages = get_recent_history(max_messages)
+    recent_messages = get_recent_history(max_messages, history=history)
 
     if not recent_messages:
         return "No previous conversation."
@@ -55,7 +68,7 @@ def get_relevant_long_term_memory(user_input: str, n_results: int = 5):
     return search_long_term_memory(user_input, n_results=n_results)
 
 
-def build_context_prompt(user_input: str, route: str):
+def build_context_prompt(user_input: str, route: str, history=None):
     """
     Builds a route-specific prompt using:
     - short-term session memory
@@ -63,7 +76,7 @@ def build_context_prompt(user_input: str, route: str):
     - current user request
     """
 
-    recent_history = format_recent_history()
+    recent_history = format_recent_history(history=history)
     long_term_memory = get_relevant_long_term_memory(user_input)
 
     if route == "browser":
@@ -96,12 +109,17 @@ User request:
 """
 
 
-def build_tool_result_prompt(user_input: str, route: str, tool_result: str):
+def build_tool_result_prompt(
+    user_input: str,
+    route: str,
+    tool_result: str,
+    history=None,
+):
     """
     Builds a final response prompt after a tool has been used.
     """
 
-    recent_history = format_recent_history()
+    recent_history = format_recent_history(history=history)
     long_term_memory = get_relevant_long_term_memory(user_input)
 
     return f"""
@@ -127,13 +145,13 @@ Do not mention internal routing unless necessary.
 """
 
 
-def build_search_rewrite_prompt(user_input: str):
+def build_search_rewrite_prompt(user_input: str, history=None):
     """
     Builds a prompt that rewrites the user's browser/search request
     into a clean standalone search query.
     """
 
-    recent_history = format_recent_history()
+    recent_history = format_recent_history(history=history)
     long_term_memory = get_relevant_long_term_memory(user_input, n_results=3)
 
     return f"""
@@ -158,13 +176,13 @@ Rules:
 """
 
 
-def build_interpreter_rewrite_prompt(user_input: str):
+def build_interpreter_rewrite_prompt(user_input: str, history=None):
     """
     Builds a prompt that rewrites the user's local computer/terminal request
     into a clean command.
     """
 
-    recent_history = format_recent_history()
+    recent_history = format_recent_history(history=history)
     long_term_memory = get_relevant_long_term_memory(user_input, n_results=3)
 
     return f"""

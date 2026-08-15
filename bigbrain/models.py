@@ -93,6 +93,29 @@ def _chat(model: str, messages, options=None):
     return response["message"]["content"]
 
 
+def list_installed_models():
+    """Returns exact local Ollama model names without pulling anything."""
+
+    response = ollama.list()
+    entries = getattr(response, "models", None)
+
+    if entries is None and isinstance(response, dict):
+        entries = response.get("models", [])
+
+    names = []
+
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            name = entry.get("model") or entry.get("name")
+        else:
+            name = getattr(entry, "model", None) or getattr(entry, "name", None)
+
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+
+    return sorted(set(names), key=str.casefold)
+
+
 def strip_thinking(text: str):
     """
     Removes DeepSeek thinking blocks from text that may be incomplete mid-stream.
@@ -225,9 +248,9 @@ def stream_chat_sentences(model: str, messages, options=None):
     }
 
 
-def stream_deepseek(prompt: str):
+def stream_deepseek(prompt: str, model: str | None = None):
     return stream_chat_sentences(
-        model=OLLAMA_MODEL_GENERAL,
+        model=model or OLLAMA_MODEL_GENERAL,
         messages=[
             {
                 "role": "user",
@@ -237,9 +260,9 @@ def stream_deepseek(prompt: str):
     )
 
 
-def stream_qwen_coder(prompt: str):
+def stream_qwen_coder(prompt: str, model: str | None = None):
     return stream_chat_sentences(
-        model=OLLAMA_MODEL_CODING,
+        model=model or OLLAMA_MODEL_CODING,
         messages=[
             {
                 "role": "system",
@@ -256,9 +279,9 @@ def stream_qwen_coder(prompt: str):
     )
 
 
-def ask_deepseek(prompt: str):
+def ask_deepseek(prompt: str, model: str | None = None):
     return _chat(
-        model=OLLAMA_MODEL_GENERAL,
+        model=model or OLLAMA_MODEL_GENERAL,
         messages=[
             {
                 "role": "user",
@@ -268,21 +291,29 @@ def ask_deepseek(prompt: str):
     )
 
 
-def ask_deepseek_light(prompt: str):
+def ask_deepseek_light(prompt: str, system_prompt: str | None = None):
+    messages = []
+
+    if system_prompt:
+        messages.append({
+            "role": "system",
+            "content": system_prompt,
+        })
+
+    messages.append({
+        "role": "user",
+        "content": prompt,
+    })
+
     return _chat(
         model=OLLAMA_MODEL_ROUTER,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt,
-            }
-        ],
+        messages=messages,
     )
 
 
-def ask_qwen_coder(prompt: str):
+def ask_qwen_coder(prompt: str, model: str | None = None):
     return _chat(
-        model=OLLAMA_MODEL_CODING,
+        model=model or OLLAMA_MODEL_CODING,
         messages=[
             {
                 "role": "system",

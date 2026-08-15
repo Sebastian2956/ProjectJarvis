@@ -22,6 +22,7 @@ from context import (
 
 from memory_client import save_long_term_memory
 from memory_rules import should_save_memory, clean_memory_text
+from safety import is_safe_command
 
 
 def _timed(timings: dict, name: str, func):
@@ -31,10 +32,15 @@ def _timed(timings: dict, name: str, func):
     return result
 
 
-def _stream_prompt(stream_factory, prompt: str, timings: dict):
+def _stream_prompt(
+    stream_factory,
+    prompt: str,
+    timings: dict,
+    response_model: str | None = None,
+):
     final_text = ""
 
-    for event in stream_factory(prompt):
+    for event in stream_factory(prompt, model=response_model):
         if event["type"] == "sentence":
             yield event
 
@@ -43,6 +49,20 @@ def _stream_prompt(stream_factory, prompt: str, timings: dict):
             timings.update(event.get("timings", {}))
 
     return final_text
+
+
+def _call_with_lock(lock, func):
+    if lock is None:
+        return func()
+
+    with lock:
+        return func()
+
+
+def _remember_exchange(user_input: str, response: str, history=None):
+    max_messages = 50 if history is not None else None
+    add_message("user", user_input, history=history, max_messages=max_messages)
+    add_message("assistant", response, history=history, max_messages=max_messages)
 
 
 def handle_user_input(user_input: str):
@@ -147,7 +167,13 @@ SUMMARY:
     return result
 
 
-def stream_voice_response(user_input: str):
+def stream_voice_response(
+    user_input: str,
+    response_model: str | None = None,
+    history=None,
+    require_command_confirmation: bool = False,
+    browser_lock=None,
+):
     """
     Voice-only streaming path.
     Yields sentence events as soon as natural speech chunks are available,
@@ -185,10 +211,14 @@ Do not mention ChromaDB, vector memory, memory_venv, or technical internals.
 Keep it short.
 """
 
-        final_text = yield from _stream_prompt(stream_deepseek, final_prompt, timings)
+        final_text = yield from _stream_prompt(
+            stream_deepseek,
+            final_prompt,
+            timings,
+            response_model=response_model,
+        )
 
-        add_message("user", user_input)
-        add_message("assistant", final_text)
+        _remember_exchange(user_input, final_text, history=history)
 
         yield {
             "type": "done",
@@ -206,7 +236,7 @@ Keep it short.
         rewrite_prompt = _timed(
             timings,
             "search_prompt_s",
-            lambda: build_search_rewrite_prompt(user_input),
+            lambda: build_search_rewrite_prompt(user_input, history=history),
         )
         browser_query = _timed(
             timings,
@@ -219,7 +249,10 @@ Keep it short.
         tool_result = _timed(
             timings,
             "browser_tool_s",
-            lambda: TOOLS["browser"](browser_query),
+            lambda: _call_with_lock(
+                browser_lock,
+                lambda: TOOLS["browser"](browser_query),
+            ),
         )
 
         final_prompt = _timed(
@@ -229,16 +262,22 @@ Keep it short.
                 user_input=user_input,
                 route=route,
                 tool_result=tool_result,
+                history=history,
             ),
         )
 
-        final_text = yield from _stream_prompt(stream_deepseek, final_prompt, timings)
+        final_text = yield from _stream_prompt(
+            stream_deepseek,
+            final_prompt,
+            timings,
+            response_model=response_model,
+        )
 
     elif route == "interpreter":
         rewrite_prompt = _timed(
             timings,
             "interpreter_prompt_s",
-            lambda: build_interpreter_rewrite_prompt(user_input),
+            lambda: build_interpreter_rewrite_prompt(user_input, history=history),
         )
         command = _timed(
             timings,
@@ -247,6 +286,36 @@ Keep it short.
         )
 
         print(f"[COMMAND] -> {command}\n")
+
+        if require_command_confirmation:
+            if not is_safe_command(command):
+                blocked_text = (
+                    "I blocked that command because it did not pass the "
+                    "command safety checks."
+                )
+                _remember_exchange(user_input, blocked_text, history=history)
+                yield {
+                    "type": "error",
+                    "code": "command_blocked",
+                    "message": blocked_text,
+                    "route": route,
+                }
+                return
+
+            confirmation_text = "This command is ready for your confirmation."
+            _remember_exchange(user_input, confirmation_text, history=history)
+            yield {
+                "type": "command_confirmation",
+                "command": command,
+                "route": route,
+            }
+            yield {
+                "type": "done",
+                "route": route,
+                "text": confirmation_text,
+                "timings": timings,
+            }
+            return
 
         tool_result = _timed(
             timings,
@@ -269,7 +338,12 @@ Do not read long raw output unless the user explicitly asked for it.
 Do not mention internal routing.
 """
 
-        final_text = yield from _stream_prompt(stream_deepseek, final_prompt, timings)
+        final_text = yield from _stream_prompt(
+            stream_deepseek,
+            final_prompt,
+            timings,
+            response_model=response_model,
+        )
 
     else:
         tool_input = _timed(
@@ -278,6 +352,7 @@ Do not mention internal routing.
             lambda: build_context_prompt(
                 user_input=user_input,
                 route=route,
+                history=history,
             ),
         )
 
@@ -286,16 +361,17 @@ Do not mention internal routing.
                 stream_qwen_coder,
                 tool_input,
                 timings,
+                response_model=response_model,
             )
         else:
             final_text = yield from _stream_prompt(
                 stream_deepseek,
                 tool_input,
                 timings,
+                response_model=response_model,
             )
 
-    add_message("user", user_input)
-    add_message("assistant", final_text)
+    _remember_exchange(user_input, final_text, history=history)
 
     yield {
         "type": "done",

@@ -1,5 +1,10 @@
 # scripts/start_jarvis.ps1
 
+param(
+    [ValidateSet("Voice", "Web", "All")]
+    [string]$Mode = "Voice"
+)
+
 $ErrorActionPreference = "Stop"
 
 # ============================================================
@@ -18,6 +23,7 @@ $MemoryServer = Join-Path $ProjectRoot "bigbrain\memory_server.py"
 $SttServer    = Join-Path $ProjectRoot "bigbrain\stt_server.py"
 $TtsServer    = Join-Path $ProjectRoot "bigbrain\tts_server.py"
 $VoiceMain    = Join-Path $ProjectRoot "bigbrain\voice_main.py"
+$WebApi       = Join-Path $ProjectRoot "bigbrain\web_api.py"
 
 $ApplioLauncher = Join-Path $ApplioRoot "run-applio.bat"
 
@@ -131,6 +137,10 @@ Confirm-FileExists $SttServer "STT server"
 Confirm-FileExists $TtsServer "TTS server"
 Confirm-FileExists $VoiceMain "Voice main"
 
+if ($Mode -in @("Web", "All")) {
+    Confirm-FileExists $WebApi "Web companion"
+}
+
 Write-Host "All required files were found." -ForegroundColor Green
 
 
@@ -235,11 +245,40 @@ else {
 
 
 # ============================================================
+# START WEB COMPANION
+# ============================================================
+
+if ($Mode -in @("Web", "All")) {
+    if (-not (Test-TcpPort -HostName "127.0.0.1" -Port 7040)) {
+        Write-Host ""
+        Write-Host "Starting web companion..." -ForegroundColor Cyan
+
+        Start-PythonWindow `
+            -Title "Jarvis - Web Companion" `
+            -PythonPath $AgentPython `
+            -ScriptPath $WebApi
+
+        Wait-ForPort -Name "Web companion" -Port 7040 -TimeoutSeconds 60
+    }
+    else {
+        Write-Host "Web companion is already running." -ForegroundColor Green
+    }
+}
+
+
+# ============================================================
 # START JARVIS VOICE MODE
 # ============================================================
 
 Write-Host ""
 Write-Host "All Jarvis services are online." -ForegroundColor Green
+
+if ($Mode -eq "Web") {
+    Write-Host "Jarvis web mode is ready." -ForegroundColor Cyan
+    Write-Host "Use the bearer token shown in the Web Companion window." -ForegroundColor Yellow
+    return
+}
+
 Write-Host "Starting Jarvis voice mode..." -ForegroundColor Cyan
 Write-Host ""
 

@@ -7,6 +7,10 @@ from models import ask_deepseek, ask_qwen_coder
 from config import OLLAMA_MODEL_BROWSER
 from safety import is_safe_command
 
+
+INTERPRETER_TIMEOUT_SECONDS = 30
+MAX_INTERPRETER_OUTPUT_CHARS = 64_000
+
 BROWSER_SYSTEM_PROMPT = """
 You are Jarvis's browser agent.
 
@@ -93,18 +97,34 @@ def coding_tool(prompt: str):
 
     return ask_qwen_coder(prompt)
 
-def interpreter_tool(command: str):
 
-    if not is_safe_command(command):
-        return f"""[INTERPRETER BLOCKED]
+def bound_interpreter_output(output: str):
+    output = str(output)
+
+    if len(output) <= MAX_INTERPRETER_OUTPUT_CHARS:
+        return output
+
+    marker = "\n\n[OUTPUT TRUNCATED]"
+    retained_length = MAX_INTERPRETER_OUTPUT_CHARS - len(marker)
+    return output[:retained_length] + marker
+
+
+def _blocked_command_result(command: str):
+    return f"""[INTERPRETER BLOCKED]
             Reason: This command may be unsafe or needs confirmation.
             Command was not executed.
             Command:
             {command}
             """
 
+def interpreter_tool(command: str):
+
     try:
-        result = subprocess.check_output(
+        # This is the final validation immediately before process creation.
+        if not is_safe_command(command):
+            return _blocked_command_result(command)
+
+        completed = subprocess.run(
             [
                 "powershell",
                 "-NoProfile",
@@ -114,22 +134,53 @@ def interpreter_tool(command: str):
                 command
             ],
             text=True,
-            stderr=subprocess.STDOUT
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=INTERPRETER_TIMEOUT_SECONDS,
+            check=False,
         )
+
+        result = completed.stdout or ""
+
+        if completed.returncode != 0:
+            return bound_interpreter_output(f"""[INTERPRETER ERROR]
+            Command:
+            {command}
+
+            Exit code: {completed.returncode}
+
+            Output:
+            {result}
+            """)
 
         if not result.strip():
             return "[INTERPRETER] Command ran successfully with no output."
 
-        return result
+        return bound_interpreter_output(result)
+
+    except subprocess.TimeoutExpired as exc:
+        partial_output = exc.output or ""
+
+        if isinstance(partial_output, bytes):
+            partial_output = partial_output.decode("utf-8", errors="replace")
+
+        return bound_interpreter_output(f"""[INTERPRETER TIMEOUT]
+            Command exceeded the {INTERPRETER_TIMEOUT_SECONDS}-second limit.
+            Command:
+            {command}
+
+            Partial output:
+            {partial_output}
+            """)
 
     except Exception as e:
-        return f"""[INTERPRETER ERROR]
+        return bound_interpreter_output(f"""[INTERPRETER ERROR]
             Command:
             {command}
 
             Error:
             {e}
-            """
+            """)
 
 
 def reasoning_tool(prompt: str):

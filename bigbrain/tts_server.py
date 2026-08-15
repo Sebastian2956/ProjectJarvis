@@ -43,6 +43,10 @@ SPEAKER_WAVS = [
     rf"{PROJECT_ROOT}\voices\JarvisV2\JarvisVoice_clean.wav",
 ]
 
+EPHEMERAL_RETENTION_SECONDS = 15 * 60
+EPHEMERAL_CLEANUP_INTERVAL_SECONDS = 60
+TERMINAL_CHUNK_STATUSES = {"played", "error"}
+
 
 torch.serialization.add_safe_globals([
     XttsConfig,
@@ -130,11 +134,13 @@ class ChunkState:
 class UtteranceState:
     utterance_id: str
     play_audio: bool
+    ephemeral: bool = False
     created_at: float = field(default_factory=time.perf_counter)
     finished_at: float | None = None
     completed_at: float | None = None
     next_play_sequence: int = 0
     chunks: dict = field(default_factory=dict)
+    cleanup_requested: bool = False
     complete_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def to_dict(self):
@@ -148,6 +154,7 @@ class UtteranceState:
         return {
             "utterance_id": self.utterance_id,
             "play_audio": self.play_audio,
+            "ephemeral": self.ephemeral,
             "completed": self.complete_event.is_set(),
             "chunk_count": len(chunks),
             "first_audio_ready_s": None
@@ -232,11 +239,12 @@ def convert_with_applio(
         add_leading_silence(final_path)
 
 
-def create_utterance(play_audio: bool):
+def create_utterance(play_audio: bool, ephemeral: bool = False):
     utterance_id = str(uuid.uuid4())
     state = UtteranceState(
         utterance_id=utterance_id,
         play_audio=play_audio,
+        ephemeral=ephemeral,
     )
 
     with STATE_LOCK:
@@ -298,6 +306,92 @@ def finish_utterance(utterance_id: str):
     return state
 
 
+def _is_valid_stream_path(path: str, utterance_id: str):
+    if not path:
+        return False
+
+    stream_root = os.path.normcase(os.path.realpath(STREAM_DIR))
+    candidate = os.path.normcase(os.path.realpath(path))
+    expected_prefix = utterance_id.replace("-", "")
+
+    try:
+        inside_stream_dir = os.path.commonpath([stream_root, candidate]) == stream_root
+    except ValueError:
+        return False
+
+    return (
+        inside_stream_dir
+        and os.path.basename(candidate).startswith(expected_prefix)
+        and candidate.lower().endswith(".wav")
+    )
+
+
+def _remove_utterance_files(state: UtteranceState):
+    paths = {
+        path
+        for chunk in state.chunks.values()
+        for path in (chunk.xtts_path, chunk.final_path)
+        if _is_valid_stream_path(path, state.utterance_id)
+    }
+
+    for path in paths:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"Could not clean up TTS stream file {path}: {exc}")
+
+
+def request_utterance_cleanup(utterance_id: str):
+    state_to_remove = None
+
+    with STATE_LOCK:
+        state = utterances.get(utterance_id)
+
+        if state is None:
+            return True
+
+        state.cleanup_requested = True
+
+        if state.finished_at is None:
+            state.finished_at = time.perf_counter()
+
+        terminal = not state.chunks or all(
+            chunk.status in TERMINAL_CHUNK_STATUSES
+            for chunk in state.chunks.values()
+        )
+
+        if not terminal:
+            return False
+
+        if not state.complete_event.is_set():
+            state.completed_at = time.perf_counter()
+            state.complete_event.set()
+
+        state_to_remove = utterances.pop(utterance_id)
+
+    with PLAYBACK_PENDING_LOCK:
+        playback_pending.pop(utterance_id, None)
+
+    _remove_utterance_files(state_to_remove)
+    return True
+
+
+def clean_stale_ephemeral_utterances():
+    cutoff = time.perf_counter() - EPHEMERAL_RETENTION_SECONDS
+
+    with STATE_LOCK:
+        stale_ids = [
+            utterance_id
+            for utterance_id, state in utterances.items()
+            if state.ephemeral and state.created_at <= cutoff
+        ]
+
+    for utterance_id in stale_ids:
+        request_utterance_cleanup(utterance_id)
+
+
 def mark_chunk_error(chunk: ChunkState, error: Exception):
     chunk.error = str(error)
     chunk.status = "error"
@@ -325,6 +419,8 @@ def advance_failed_chunks(utterance_id: str):
 
 
 def maybe_mark_utterance_complete(utterance_id: str):
+    cleanup_requested = False
+
     with STATE_LOCK:
         state = utterances.get(utterance_id)
 
@@ -334,16 +430,22 @@ def maybe_mark_utterance_complete(utterance_id: str):
         if not state.chunks:
             state.completed_at = time.perf_counter()
             state.complete_event.set()
-            return
+        else:
+            done = all(
+                chunk.status in TERMINAL_CHUNK_STATUSES
+                for chunk in state.chunks.values()
+            )
 
-        done = all(
-            chunk.status in {"played", "error"}
-            for chunk in state.chunks.values()
+            if done and not state.complete_event.is_set():
+                state.completed_at = time.perf_counter()
+                state.complete_event.set()
+
+        cleanup_requested = (
+            state.cleanup_requested and state.complete_event.is_set()
         )
 
-        if done and not state.complete_event.is_set():
-            state.completed_at = time.perf_counter()
-            state.complete_event.set()
+    if cleanup_requested:
+        request_utterance_cleanup(utterance_id)
 
 
 def xtts_worker():
@@ -400,6 +502,12 @@ def playback_worker():
             playback_queue.task_done()
 
 
+def ephemeral_cleanup_worker():
+    while True:
+        time.sleep(EPHEMERAL_CLEANUP_INTERVAL_SECONDS)
+        clean_stale_ephemeral_utterances()
+
+
 def drain_playback(utterance_id: str):
     while True:
         advance_failed_chunks(utterance_id)
@@ -449,6 +557,7 @@ def start_workers():
         ("Jarvis XTTS worker", xtts_worker),
         ("Jarvis RVC worker", rvc_worker),
         ("Jarvis playback worker", playback_worker),
+        ("Jarvis ephemeral cleanup worker", ephemeral_cleanup_worker),
     ]:
         thread = threading.Thread(target=target, name=name, daemon=True)
         thread.start()
@@ -521,11 +630,32 @@ class TTSHandler(BaseHTTPRequestHandler):
 
     def _handle_utterance_start(self, data):
         play_audio = bool(data.get("play_audio", True))
-        state = create_utterance(play_audio=play_audio)
+        ephemeral = bool(data.get("ephemeral", False))
+        state = create_utterance(
+            play_audio=play_audio,
+            ephemeral=ephemeral,
+        )
 
         self._send_json({
             "ok": True,
             "utterance_id": state.utterance_id,
+        })
+
+    def _handle_utterance_cleanup(self, data):
+        utterance_id = data.get("utterance_id", "").strip()
+
+        if not utterance_id:
+            self._send_json({
+                "ok": False,
+                "error": "No utterance_id provided.",
+            }, status=400)
+            return
+
+        cleaned = request_utterance_cleanup(utterance_id)
+        self._send_json({
+            "ok": True,
+            "utterance_id": utterance_id,
+            "cleaned": cleaned,
         })
 
     def _handle_utterance_chunk(self, data):
@@ -601,6 +731,10 @@ class TTSHandler(BaseHTTPRequestHandler):
 
             if self.path == "/utterance/finish":
                 self._handle_utterance_finish(data)
+                return
+
+            if self.path == "/utterance/cleanup":
+                self._handle_utterance_cleanup(data)
                 return
 
             self._send_json({
