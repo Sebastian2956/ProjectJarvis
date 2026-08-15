@@ -1,6 +1,6 @@
-# ProjectJarvis
+# Project Jarvis
 
-ProjectJarvis is a local-first personal assistant built around a small Python orchestration layer named `bigbrain`. It routes user requests to local LLMs, browser automation, a guarded PowerShell interpreter, persistent vector memory, speech-to-text, and text-to-speech with optional Applio/RVC voice conversion.
+Project Jarvis is a local-first personal assistant built around a Python orchestration layer named `bigbrain`. It routes requests to local Ollama models, browser automation, a guarded PowerShell interpreter, persistent vector memory, speech-to-text, and text-to-speech with optional Applio/RVC voice conversion. It now includes a browser interface backed by an authenticated loopback companion.
 
 The project currently targets Windows with an NVIDIA GPU. The default configuration assumes the repository lives at `C:\AI\ProjectJarvis` and that Applio is installed at `C:\AI\Tools\ApplioV3.6.2`.
 
@@ -8,6 +8,9 @@ The project currently targets Windows with an NVIDIA GPU. The default configurat
 
 - Text chat loop through `bigbrain/main.py`
 - Voice mode with wake words through `bigbrain/voice_main.py`
+- Web interface with Text, Voice, and Hybrid interaction modes
+- Request-scoped selection from models already installed in Ollama
+- Live idle, listening, thinking, speaking, and error states
 - Local model routing through Ollama
 - Specialized routes for browser, coding, interpreter, and general reasoning tasks
 - Browser automation through `browser-use` and Playwright
@@ -17,7 +20,7 @@ The project currently targets Windows with an NVIDIA GPU. The default configurat
 - STT server using `faster-whisper`
 - TTS server using Coqui XTTS v2
 - Optional Applio/RVC conversion for a custom Jarvis-style voice
-- Utility scripts for testing STT, TTS, browser automation, memory, and Applio training
+- Manual experiment scripts for STT, TTS, browser automation, memory, and Applio training
 
 ## Repository Layout
 
@@ -33,9 +36,13 @@ ProjectJarvis/
 |   |-- memory_server.py       # Long-term memory HTTP server
 |   |-- stt_server.py          # Speech-to-text HTTP server
 |   |-- tts_server.py          # Text-to-speech HTTP server
+|   |-- web_api.py             # Authenticated loopback web companion
+|   |-- web_runtime.py         # Web sessions, validation, and service adapters
 |   `-- safety.py              # Local command safety checks
+|-- web/                       # React/Vinext browser interface
+|-- docs/                      # Web startup and cleanup notes
 |-- requirements/              # Separate dependency sets by subsystem
-|-- scripts/                   # Test, conversion, and training utilities
+|-- scripts/                   # Launchers and side-effecting manual utilities
 |-- voices/                    # Speaker/reference voice audio
 |-- audio/                     # Generated audio and microphone captures
 |-- memory/                    # Local ChromaDB data
@@ -57,19 +64,19 @@ The `audio/`, `memory/`, `models/`, virtual environment folders, logs, and model
 - Ollama installed and running
 - Playwright browser dependencies for browser automation
 - Applio running locally for custom RVC voice conversion
+- Node.js 22.13 or newer for local frontend development
 
 The code uses Windows-specific modules and paths, including `winsound`, PowerShell commands, and hard-coded `C:\AI\...` paths. Running on macOS or Linux will require code changes.
 
 ### Ollama Models
 
-Install Ollama, then pull the models used by `bigbrain/models.py`:
+Check the models already installed before changing the local Ollama installation:
 
 ```powershell
-ollama pull deepseek-r1:7b
-ollama pull qwen2.5-coder:14b
+ollama list
 ```
 
-The default conversational and routing model is `deepseek-r1:7b` for lower voice latency. Keep `qwen2.5-coder:14b` for coding, browser-agent, and PowerShell command rewrite tasks. Larger DeepSeek models can remain installed for experiments, but they are no longer the default voice path.
+The web model picker lists installed models only and never downloads one. Its selection controls the response model for that request. Routing, browser-agent, search-rewrite, and interpreter-rewrite tasks retain the specialized defaults in `bigbrain/config.py`. The current defaults expect `deepseek-r1:7b` and `qwen2.5-coder:14b`; install a missing model only after confirming it is not already present and deciding that model is required.
 
 Make sure the Ollama service is running before starting Jarvis.
 
@@ -152,7 +159,28 @@ This dependency set includes GPU-heavy packages and Coqui TTS from GitHub. Insta
 
 ## Running ProjectJarvis
 
-### Minimum Text Mode
+### Recommended Launcher
+
+The launcher directly invokes the correct interpreter from each virtual environment. Its existing default remains wake-word Voice mode:
+
+| Command | Result |
+| --- | --- |
+| `.\scripts\start_jarvis.ps1` | Start all local services and existing Voice mode. |
+| `.\scripts\start_jarvis.ps1 -Mode Voice` | Explicit form of the default. |
+| `.\scripts\start_jarvis.ps1 -Mode Web` | Start local services and the loopback web companion without wake-word capture. |
+| `.\scripts\start_jarvis.ps1 -Mode All` | Start the web companion and existing Voice mode together. |
+
+Web mode listens only at `http://127.0.0.1:7040` and prints a bearer token in the companion window. Start the local frontend in another window:
+
+```powershell
+Set-Location C:\AI\ProjectJarvis\web
+npm ci
+npm run dev
+```
+
+Open `http://localhost:3000` or the exact allowed URL printed by the frontend, then pair with the token from the companion window. See [docs/web-app.md](docs/web-app.md) for origin configuration, hosted-frontend limitations, model behavior, and mode details.
+
+### Terminal Text Mode
 
 Start the memory server in one PowerShell window:
 
@@ -172,9 +200,9 @@ python bigbrain\main.py
 
 Type `exit`, `quit`, or `bye` to stop the text loop.
 
-### Full Voice Mode
+### Manual Voice Startup
 
-Voice mode needs these local services:
+The launcher above is the normal startup path. For manual diagnosis, Voice mode needs these local services:
 
 1. Ollama
 2. Memory server on `127.0.0.1:7010`
@@ -239,12 +267,15 @@ Shutdown commands include:
 
 | Service | File | Port |
 | --- | --- | --- |
+| Ollama | External service | `11434` |
+| Applio | External app | `6969` |
 | Memory server | `bigbrain/memory_server.py` | `7010` |
 | STT server | `bigbrain/stt_server.py` | `7020` |
 | TTS server | `bigbrain/tts_server.py` | `7030` |
-| Applio | External app | `6969` |
+| Web companion | `bigbrain/web_api.py` | `7040` |
+| Frontend development server | `web/` | `3000` by default |
 
-The clients default to localhost URLs:
+The Python services and companion bind to localhost. The clients default to localhost URLs:
 
 - `bigbrain/memory_client.py`
 - `bigbrain/voice_client.py`
@@ -283,7 +314,7 @@ Memory is only saved when a user uses phrases such as:
 - `for future reference`
 - `from now on`
 
-You can test memory manually:
+The old memory experiment writes to the real persistent store. Review its sample data before running it:
 
 ```powershell
 .\memory_venv\Scripts\Activate.ps1
@@ -324,12 +355,16 @@ Set `JARVIS_PROFILE=1` before starting `voice_main.py` to print per-interaction 
 
 Reference voice samples are stored under `voices/`.
 
-## Utility Scripts
+The browser voice path records and encodes WAV audio in the browser, sends it through the companion to the STT service, and returns generated WAV output to the browser for ordered playback. The server-side wake-word and speaker pipeline remains available in Voice and All launcher modes.
+
+## Manual Utility Scripts
+
+The `scripts/*_test.py` files are side-effecting experiments, not automated tests. They may write persistent memory, record audio, load GPU models, or open a visible browser. Review each file before running it.
 
 | Script | Purpose |
 | --- | --- |
-| `scripts\memory_test.py` | Save and search a sample memory |
-| `scripts\stt_test.py` | Test Whisper transcription |
+| `scripts\memory_test.py` | Write and search a sample in the real memory store |
+| `scripts\stt_test.py` | Record audio and run an older Whisper experiment; its input paths currently differ |
 | `scripts\tts_test.py` | Generate a sample XTTS output |
 | `scripts\browser_use_test.py` | Test browser-use with Ollama |
 | `scripts\playwright_test.py` | Test Playwright browser launch |
@@ -362,41 +397,46 @@ Runtime environment overrides are centralized in `bigbrain\config.py`:
 - `JARVIS_MODEL_BROWSER` defaults to `qwen2.5-coder:14b`
 - `JARVIS_OLLAMA_KEEP_ALIVE` defaults to `10m`
 - `JARVIS_PLAYBACK_LEAD_IN_MS` defaults to `180` to avoid clipping the first syllable of short streamed audio chunks
+- `JARVIS_WEB_ORIGINS` replaces the default exact-origin allowlist for the companion
+- `JARVIS_WEB_TOKEN` optionally supplies a stable bearer token of at least 32 characters
 
 If you fork the project and clone it somewhere else, update these files first:
 
+- `scripts\start_jarvis.ps1`
 - `bigbrain\memory_store.py`
 - `bigbrain\stt_server.py`
-- `bigbrain\stt_worker.py`
 - `bigbrain\tts_server.py`
-- `bigbrain\tts_worker.py`
 - `scripts\*.py` files that reference `C:\AI\ProjectJarvis` or `C:\AI\Tools`
 
 A future improvement would be to move these values into environment variables or a real config file.
 
 ## Security Notes
 
-The interpreter route can execute local PowerShell commands. `bigbrain/safety.py` blocks many destructive commands and patterns, but this is not a complete sandbox.
+The interpreter route can execute local PowerShell commands. `bigbrain/safety.py` blocks many destructive commands and patterns, but this is not a complete sandbox. The web flow adds explicit, expiring, single-use command confirmation; it does not turn command execution into a sandbox.
 
 Before exposing this assistant to other users or network access:
 
 - Keep services bound to `127.0.0.1`
 - Do not expose the interpreter route over the internet
+- Keep the companion bearer token private and review every proposed command
 - Review and tighten `bigbrain/safety.py`
 - Avoid running the assistant as an administrator
 - Treat browser automation as capable of interacting with live websites
 - Do not commit secrets, model weights, generated memory, or private audio
 
+A privately hosted frontend still depends on the companion running on the same Windows machine as the browser. Another device cannot reach that machine through its own `127.0.0.1`; an authenticated tunnel is a separate architecture and is not included. See [docs/web-app.md](docs/web-app.md).
+
 ## Troubleshooting
 
 ### Ollama model not found
 
-Pull the missing model:
+Inspect the local inventory first:
 
 ```powershell
-ollama pull deepseek-r1:7b
-ollama pull qwen2.5-coder:14b
+ollama list
 ```
+
+Select one of the returned names in the web interface. Project Jarvis does not automatically install models. If a configured specialized model is absent, decide whether to install it or change the corresponding `JARVIS_MODEL_*` setting.
 
 ### Memory search/save fails
 
@@ -446,6 +486,11 @@ Check that Windows has a default microphone and output device configured. The ST
 - Prefer adding new assistant behavior through `bigbrain/tools.py` and route selection through `bigbrain/router.py`.
 - Keep long-running model servers alive instead of repeatedly loading models for each request.
 - Review hard-coded paths when moving the project to another machine.
+- Work on a feature branch, inspect `git status`, and preserve unrelated local changes.
+- Keep commits small and human-readable; run relevant checks before each commit.
+- Review the branch, changed files, test results, and commits before pushing. Do not push directly to `main` or `master` without explicit approval.
+
+See [docs/cleanup-inventory.md](docs/cleanup-inventory.md) for verified legacy candidates and operational risks that were intentionally left in place.
 
 ## License
 
