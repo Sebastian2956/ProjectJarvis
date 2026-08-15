@@ -1,6 +1,7 @@
 # ProjectJarvis
 
 ProjectJarvis is a local-first personal assistant built around a small Python orchestration layer named `bigbrain`. It routes user requests to local LLMs, browser automation, a guarded PowerShell interpreter, persistent vector memory, speech-to-text, and text-to-speech with optional Applio/RVC voice conversion.
+<img width="5117" height="2007" alt="image" src="https://github.com/user-attachments/assets/2b7b12bf-acc0-4201-978d-19e33ee33300" />
 
 The project currently targets Windows with an NVIDIA GPU. The default configuration assumes the repository lives at `C:\AI\ProjectJarvis` and that Applio is installed at `C:\AI\Tools\ApplioV3.6.2`.
 
